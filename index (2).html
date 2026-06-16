@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>🍽️ טועמים מדרגים - יומן המסעדות האישי שלך</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Google Fonts - Rubik (Heberw) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Rubik:ital,wght@0,300..900;1,300..900&display=swap" rel="stylesheet">
+
+  <!-- Babel Standalone for JSX compilation in the browser -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    body {
+      font-family: 'Rubik', sans-serif;
+    }
+  </style>
+</head>
+<body class="bg-[#FAF9F6] text-[#1F1F1F] min-h-screen">
+
+  <div id="root"></div>
+
+  <!-- React & ESM Imports via Babel -->
+  <script type="text/babel" data-type="module">
+    import React, { useState, useEffect } from 'https://esm.sh/react@18.2.0';
+    import ReactDOM from 'https://esm.sh/react-dom@18.2.0/client';
+    
+    // ייבוא Firebase Web SDK בגרסה המעודכנת 11.6.1
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
+    import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js';
+    import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
+
+    // ----------------------------------------------------------------------
+    // מנגנון אתחול Firebase בטוח (תומך גם בריצה מקומית ללא שרת פעיל)
+    // ----------------------------------------------------------------------
+    let app, auth, db, appId;
+    let useFirebase = false;
+
+    try {
+      if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+        const firebaseConfig = JSON.parse(__firebase_config);
+        app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getFirestore(app);
+        appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        useFirebase = true;
+      }
+    } catch (e) {
+      console.warn("Firebase configuration was not found or is invalid. Switching to Local Memory Mode.", e);
+    }
+
+    // קבועים
+    const RESTAURANT_TYPES = [
+      'בשרי',
+      'חלבי',
+      'איטלקי',
+      'טבעוני / צמחוני',
+      'אסייתי',
+      'דגים',
+      'בית קפה / מאפה',
+      'קינוחים',
+      'אחר'
+    ];
+
+    const INITIAL_RESTAURANTS_SAMPLE = [
+      {
+        id: 'sample-1',
+        name: 'בורגר סטיישן',
+        type: 'בשרי',
+        location: 'אשדוד, אזור התעשייה',
+        dishes: 'המבורגר בקר פרימיום עם צ׳יפס פריך',
+        wasTasty: 'טעים מאוד! 😋',
+        rating: 5,
+        priceRange: '₪₪',
+        review: 'המבורגר עסיסי ואיכותי ברמות גבוהות, מידת עשייה מדויקת ושירות מעולה.',
+        date: '2026-06-12',
+        recommend: true,
+      },
+      {
+        id: 'sample-2',
+        name: 'לה פיאצה',
+        type: 'איטלקי',
+        location: 'אשדוד, מרכז העיר',
+        dishes: 'פיצה נפוליטנית עם מוצרלה טרייה ובזיליקום',
+        wasTasty: 'טעים מאוד! 😋',
+        rating: 5,
+        priceRange: '₪₪',
+        review: 'הפיצה הכי טעימה שאכלתי! הבצק היה קריספי ואווירירי, הגבינה נמתחת והרוטב עשיר ועשוי מעגבניות טריות.',
+        date: '2026-06-10',
+        recommend: true,
+      }
+    ];
+
+    function App() {
+      const [user, setUser] = useState(null);
+      const [loadingAuth, setLoadingAuth] = useState(useFirebase);
+      const [loadingData, setLoadingData] = useState(useFirebase);
+      const [restaurants, setRestaurants] = useState([]);
+      const [errorMsg, setErrorMsg] = useState('');
+      const [localMode, setLocalMode] = useState(!useFirebase);
+
+      // מצבי סינון וחיפוש
+      const [searchTerm, setSearchTerm] = useState('');
+      const [selectedTypeFilter, setSelectedTypeFilter] = useState('הכל');
+      const [selectedRatingFilter, setSelectedRatingFilter] = useState('הכל');
+      const [sortBy, setSortBy] = useState('date-desc');
+
+      // מודאלים וטפסים
+      const [isFormOpen, setIsFormOpen] = useState(false);
+      const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+      const [isSaving, setIsSaving] = useState(false);
+
+      // מצב טופס הוספה
+      const [formData, setFormData] = useState({
+        name: '',
+        type: 'בשרי',
+        location: '',
+        dishes: '',
+        wasTasty: 'טעים מאוד! 😋',
+        rating: 5,
+        priceRange: '₪₪',
+        review: '',
+        date: new Date().toISOString().split('T')[0],
+        recommend: true
+      });
+
+      // (1) התחברות אנונימית מאובטחת לענן כשהאפליקציה עולה (רק אם מופעל פיירבייס)
+      useEffect(() => {
+        if (!useFirebase) {
+          // מצב לוקאלי בלבד - טוען נתוני דוגמה כברירת מחדל
+          setRestaurants(INITIAL_RESTAURANTS_SAMPLE);
+          setLoadingAuth(false);
+          setLoadingData(false);
+          return;
+        }
+
+        const initAuth = async () => {
+          try {
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+              await signInWithCustomToken(auth, __initial_auth_token);
+            } else {
+              await signInAnonymously(auth);
+            }
+          } catch (err) {
+            console.error("Auth error:", err);
+            setErrorMsg('שגיאה בחיבור מאובטח לענן. האפליקציה תפעל במצב מקומי ללא סנכרון.');
+            setLocalMode(true);
+            setRestaurants(INITIAL_RESTAURANTS_SAMPLE);
+            setLoadingAuth(false);
+            setLoadingData(false);
+          }
+        };
+        initAuth();
+
+        const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+          setUser(currentUser);
+          setLoadingAuth(false);
+        });
+
+        return () => unsubscribe();
+      }, []);
+
+      // (2) האזנה בזמן אמת לדירוגים האישיים של המשתמש מהענן
+      useEffect(() => {
+        if (!user || localMode || !useFirebase) return;
+
+        setLoadingData(true);
+        const userRestaurantsCollection = collection(db, 'artifacts', appId, 'users', user.uid, 'restaurants');
+
+        const unsubscribe = onSnapshot(
+          userRestaurantsCollection,
+          (snapshot) => {
+            const loadedList = [];
+            snapshot.forEach((doc) => {
+              loadedList.push({ id: doc.id, ...doc.data() });
+            });
+            setRestaurants(loadedList);
+            setLoadingData(false);
+          },
+          (error) => {
+            console.error("Firestore loading error:", error);
+            setErrorMsg('שגיאה בטעינת הנתונים שלך מהענן. מעבר למצב זיכרון מקומי.');
+            setLocalMode(true);
+            setRestaurants(INITIAL_RESTAURANTS_SAMPLE);
+            setLoadingData(false);
+          }
+        );
+
+        return () => unsubscribe();
+      }, [user, localMode]);
+
+      // הגשת טופס הוספה - שמירה לענן או לזיכרון מקומי
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!formData.name.trim()) return;
+
+        setIsSaving(true);
+        const newId = Date.now().toString();
+
+        try {
+          if (useFirebase && user && !localMode) {
+            const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'restaurants', newId);
+            await setDoc(docRef, {
+              ...formData,
+              createdAt: new Date().toISOString()
+            });
+          } else {
+            // שמירה מקומית
+            setRestaurants(prev => [
+              { id: newId, ...formData, createdAt: new Date().toISOString() },
+              ...prev
+            ]);
+          }
+
+          // איפוס הטופס וסגירה
+          setFormData({
+            name: '',
+            type: 'בשרי',
+            location: '',
+            dishes: '',
+            wasTasty: 'טעים מאוד! 😋',
+            rating: 5,
+            priceRange: '₪₪',
+            review: '',
+            date: new Date().toISOString().split('T')[0],
+            recommend: true
+          });
+          setIsFormOpen(false);
+        } catch (err) {
+          console.error("Error saving restaurant:", err);
+          setErrorMsg('לא הצלחנו לשמור את המסעדה. נסה שוב.');
+        } finally {
+          setIsSaving(false);
+        }
+      };
+
+      // מחיקת מסעדה
+      const handleDeleteConfirm = async () => {
+        if (!deleteConfirmId) return;
+
+        try {
+          if (useFirebase && user && !localMode) {
+            const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'restaurants', deleteConfirmId);
+            await deleteDoc(docRef);
+          } else {
+            // מחיקה מקומית
+            setRestaurants(prev => prev.filter(r => r.id !== deleteConfirmId));
+          }
+          setDeleteConfirmId(null);
+        } catch (err) {
+          console.error("Error deleting restaurant:", err);
+          setErrorMsg('שגיאה במחיקת המסעדה.');
+        }
+      };
+
+      // ייבוא נתוני דוגמה ראשוניים
+      const handleLoadSamples = async () => {
+        setIsSaving(true);
+        try {
+          if (useFirebase && user && !localMode) {
+            for (const sample of INITIAL_RESTAURANTS_SAMPLE) {
+              const newId = Math.random().toString(36).substring(2, 9);
+              const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'restaurants', newId);
+              await setDoc(docRef, {
+                ...sample,
+                createdAt: new Date().toISOString()
+              });
+            }
+          } else {
+            // הוספה מקומית
+            setRestaurants(prev => {
+              const ids = prev.map(r => r.id);
+              const uniqueSamples = INITIAL_RESTAURANTS_SAMPLE.filter(s => !ids.includes(s.id));
+              return [...uniqueSamples, ...prev];
+            });
+          }
+        } catch (err) {
+          console.error("Error importing samples:", err);
+          setErrorMsg('שגיאה בייבוא מסעדות דוגמה.');
+        } finally {
+          setIsSaving(false);
+        }
+      };
+
+      // חישוב נתונים סטטיסטיים
+      const totalRestaurants = restaurants.length;
+      const avgRating = totalRestaurants > 0 
+        ? (restaurants.reduce((acc, curr) => acc + curr.rating, 0) / totalRestaurants).toFixed(1)
+        : 0;
+      const recommendedPercent = totalRestaurants > 0
+        ? Math.round((restaurants.filter(r => r.recommend).length / totalRestaurants) * 100)
+        : 0;
+
+      // סינון ומיון המסעדות
+      const filteredRestaurants = restaurants
+        .filter(r => {
+          const matchSearch = (r.name || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
+                              (r.dishes || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                              (r.location || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                              (r.review || '').toLowerCase().includes(searchTerm.toLowerCase());
+          const matchType = selectedTypeFilter === 'הכל' || r.type === selectedTypeFilter;
+          const matchRating = selectedRatingFilter === 'הכל' || r.rating === parseInt(selectedRatingFilter);
+          return matchSearch && matchType && matchRating;
+        })
+        .sort((a, b) => {
+          if (sortBy === 'date-desc') return new Date(b.date) - new Date(a.date);
+          if (sortBy === 'date-asc') return new Date(a.date) - new Date(b.date);
+          if (sortBy === 'rating-desc') return b.rating - a.rating;
+          if (sortBy === 'rating-asc') return a.rating - b.rating;
+          return 0;
+        });
+
+      // רכיב כוכבים לדירוג אינטראקטיבי ותצוגה
+      const Stars = ({ rating, interactive = false, onChange = () => {} }) => {
+        return (
+          <div className="flex gap-1 items-center" dir="ltr">
+            {[1, 2, 3, 4, 5].map((star) => (
+              <button
+                key={star}
+                type="button"
+                disabled={!interactive}
+                onClick={() => onChange(star)}
+                className={`transition-all duration-150 ${interactive ? 'hover:scale-125 focus:outline-none' : ''}`}
+                aria-label={`דירוג ${star} כוכבים`}
+              >
+                <svg
+                  className={`w-5.5 h-5.5 ${star <= rating ? 'text-[#F26419] fill-[#F26419] drop-shadow-[0_0_2px_rgba(242,100,25,0.3)]' : 'text-stone-200'}`}
+                  viewBox="0 0 24 24"
+                  width="22"
+                  height="22"
+                  fill="currentColor"
+                >
+                  <path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" />
+                </svg>
+              </button>
+            ))}
+          </div>
+        );
+      };
+
+      return (
+        <div className="min-h-screen bg-[#FAF9F6] text-[#1F1F1F] font-sans antialiased selection:bg-[#F26419] selection:text-white" dir="rtl">
+          {/* סרגל עליון */}
+          <header className="bg-white border-b border-stone-200/80 py-5 px-6 sticky top-0 z-40 shadow-sm">
+            <div className="max-w-6xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-4">
+              <div className="flex items-center gap-4 w-full sm:w-auto">
+                <div className="bg-stone-900 text-white border-2 border-stone-900 px-4 py-2 rounded-xl font-black text-xl tracking-wider shadow-md">
+                  🍽️ טועמים מדרגים
+                </div>
+                
+                <div className="text-right">
+                  <span className="text-xs font-bold text-stone-500 uppercase tracking-widest block">יומן חוויות וארוחות טעימות</span>
+                  {!localMode && user ? (
+                    <span className="inline-flex items-center gap-1.5 text-[10px] text-[#F26419] font-bold uppercase mt-1 bg-[#F26419]/5 px-2.5 py-0.5 rounded border border-[#F26419]/15">
+                      <span className="w-1.5 h-1.5 bg-[#F26419] rounded-full animate-pulse"></span>
+                      מסונכרן לענן האישי שלך
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-[10px] text-stone-500 font-bold uppercase mt-1 bg-stone-100 px-2.5 py-0.5 rounded border border-stone-200">
+                      מצב זיכרון מקומי
+                    </span>
+                  )}
+                </div>
+              </div>
+              
+              <button
+                onClick={() => setIsFormOpen(true)}
+                disabled={loadingAuth}
+                className="w-full sm:w-auto bg-[#F26419] hover:bg-[#d65210] active:scale-95 text-white font-extrabold text-sm tracking-wider px-6 py-3 rounded-xl transition-all duration-200 shadow-md shadow-[#F26419]/20"
+              >
+                ⭐ הוסף חוות דעת חדשה
+              </button>
+            </div>
+          </header>
+
+          <main className="max-w-6xl mx-auto px-6 py-8">
+            {errorMsg && (
+              <div className="bg-red-50 border border-red-200 text-red-800 p-4 rounded-xl mb-8 flex justify-between items-center text-sm font-medium">
+                <span className="flex items-center gap-2">⚠️ {errorMsg}</span>
+                <button onClick={() => setErrorMsg('')} className="underline text-xs hover:text-black">סגור</button>
+              </div>
+            )}
+
+            {(loadingAuth || loadingData) ? (
+              <div className="flex flex-col items-center justify-center py-24 text-stone-400">
+                <div className="w-12 h-12 border-4 border-stone-100 border-t-[#F26419] rounded-full animate-spin mb-4"></div>
+                <p className="text-xs font-bold uppercase tracking-widest text-stone-500">טוען את היומן האישי שלך...</p>
+              </div>
+            ) : (
+              <>
+                {/* סטטיסטיקות */}
+                <section className="grid grid-cols-1 sm:grid-cols-3 gap-6 mb-10">
+                  <div className="bg-white border border-stone-200/80 p-6 rounded-2xl flex items-center justify-between shadow-sm hover:shadow-md transition-shadow">
+                    <div>
+                      <div className="text-[11px] font-bold text-stone-400 tracking-wider uppercase mb-1">מסעדות שחוויתי</div>
+                      <div className="text-4xl font-black text-stone-900">{totalRestaurants}</div>
+                    </div>
+                    <span className="text-3xl bg-[#F26419]/5 p-2 rounded-xl text-[#F26419]">📍</span>
+                  </div>
+
+                  <div className="bg-white border border-stone-200/80 p-6 rounded-2xl flex items-center justify-between shadow-sm hover:shadow-md transition-shadow">
+                    <div>
+                      <div className="text-[11px] font-bold text-stone-400 tracking-wider uppercase mb-1">דירוג ממוצע</div>
+                      <div className="text-4xl font-black text-stone-900">{avgRating} <span className="text-xs text-stone-400 font-normal">/ 5</span></div>
+                    </div>
+                    <span className="text-3xl bg-amber-500/5 p-2 rounded-xl text-amber-500">✨</span>
+                  </div>
+
+                  <div className="bg-white border border-stone-200/80 p-6 rounded-2xl flex items-center justify-between shadow-sm hover:shadow-md transition-shadow">
+                    <div>
+                      <div className="text-[11px] font-bold text-stone-400 tracking-wider uppercase mb-1">אחוז המלצות</div>
+                      <div className="text-4xl font-black text-stone-900">{recommendedPercent}%</div>
+                    </div>
+                    <span className="text-3xl bg-emerald-500/5 p-2 rounded-xl text-emerald-500">❤️</span>
+                  </div>
+                </section>
+
+                {/* חיפוש ופילטרים */}
+                <section className="bg-white border border-stone-200 p-6 rounded-2xl mb-8 space-y-6 shadow-sm">
+                  <div className="flex flex-col md:flex-row gap-4">
+                    <div className="flex-1 relative">
+                      <input
+                        type="text"
+                        placeholder="חיפוש חופשי לפי שם, מנה, מיקום או מילים מחוות הדעת..."
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        className="w-full pr-11 pl-4 py-3 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900 font-medium"
+                        aria-label="חיפוש חופשי"
+                      />
+                      <div className="absolute right-4 top-1/2 -translate-y-1/2 text-stone-400">
+                        🔍
+                      </div>
+                    </div>
+
+                    <div className="w-full md:w-56">
+                      <select
+                        value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value)}
+                        className="w-full px-4 py-3 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900 font-bold cursor-pointer"
+                        aria-label="מיון רשומות"
+                      >
+                        <option value="date-desc">🕒 הכי חדשים קודם</option>
+                        <option value="date-asc">🕒 הכי ישנים קודם</option>
+                        <option value="rating-desc">⭐ דירוג: גבוה לנמוך</option>
+                        <option value="rating-asc">⭐ דירוג: נמוך לגבוה</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-4 pt-4 border-t border-stone-100">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold tracking-wider uppercase text-stone-400">סוג מטבח:</span>
+                      <button
+                        onClick={() => setSelectedTypeFilter('הכל')}
+                        className={`px-3.5 py-1.5 text-xs font-bold rounded-xl border transition-all ${
+                          selectedTypeFilter === 'הכל'
+                            ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                            : 'bg-white border-stone-200 text-stone-600 hover:border-stone-400'
+                        }`}
+                      >
+                        הכל
+                      </button>
+                      {RESTAURANT_TYPES.map(type => {
+                        const count = restaurants.filter(r => r.type === type).length;
+                        if (count === 0) return null;
+                        return (
+                          <button
+                            key={type}
+                            onClick={() => setSelectedTypeFilter(type)}
+                            className={`px-3.5 py-1.5 text-xs font-bold rounded-xl border transition-all ${
+                              selectedTypeFilter === type
+                                ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                                : 'bg-white border-stone-200 text-stone-600 hover:border-stone-400'
+                            }`}
+                          >
+                            {type} ({count})
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold tracking-wider uppercase text-stone-400">סינון לפי דירוג:</span>
+                      <button
+                        onClick={() => setSelectedRatingFilter('הכל')}
+                        className={`px-3.5 py-1.5 text-xs font-bold rounded-xl border transition-all ${
+                          selectedRatingFilter === 'הכל'
+                            ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                            : 'bg-white border-stone-200 text-stone-600 hover:border-stone-400'
+                        }`}
+                      >
+                        הכל
+                      </button>
+                      {[5, 4, 3, 2, 1].map(num => {
+                        const count = restaurants.filter(r => r.rating === num).length;
+                        if (count === 0) return null;
+                        return (
+                          <button
+                            key={num}
+                            onClick={() => setSelectedRatingFilter(num.toString())}
+                            className={`px-3.5 py-1.5 text-xs font-bold rounded-xl border transition-all flex items-center gap-1 ${
+                              selectedRatingFilter === num.toString()
+                                ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                                : 'bg-white border-stone-200 text-stone-600 hover:border-stone-400'
+                            }`}
+                          >
+                            <span>{num} ★</span>
+                            <span className="text-[10px] opacity-70">({count})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </section>
+
+                {/* רשימת כרטיסי מסעדות */}
+                {filteredRestaurants.length === 0 ? (
+                  <div className="bg-white p-12 rounded-2xl border border-stone-200 text-center shadow-sm">
+                    <span className="text-4xl block mb-3 text-stone-300">🍽️</span>
+                    <h3 className="text-lg font-bold text-stone-800 mb-1">היומן עדיין פתוח לביקורות</h3>
+                    <p className="text-sm text-stone-400 max-w-md mx-auto mb-6">אין עדיין רשומות בקטגוריה זו או בהגדרות החיפוש הללו.</p>
+                    {restaurants.length === 0 && (
+                      <button
+                        onClick={handleLoadSamples}
+                        disabled={isSaving}
+                        className="bg-white text-[#F26419] border border-[#F26419]/40 px-6 py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-colors hover:bg-[#F26419] hover:text-white shadow-sm"
+                      >
+                        🌱 ייבא נתוני הדגמה נגישים
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {filteredRestaurants.map((restaurant) => (
+                      <article
+                        key={restaurant.id}
+                        className="bg-white rounded-2xl border border-stone-200/80 hover:border-[#F26419]/30 transition-all duration-300 flex flex-col relative overflow-hidden shadow-sm hover:shadow-md"
+                      >
+                        <div className="h-1 bg-gradient-to-l from-[#F26419] to-amber-500 opacity-80"></div>
+
+                        <div className="p-6 flex-1 space-y-4">
+                          <div className="flex justify-between items-start gap-4">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap gap-2 items-center">
+                                <span className="bg-[#F26419]/5 text-[#F26419] text-[9px] font-black uppercase tracking-wider px-2.5 py-1 rounded border border-[#F26419]/15">
+                                  {restaurant.type}
+                                </span>
+                                <span className="bg-stone-50 text-stone-500 text-[9px] font-bold px-2.5 py-1 rounded border border-stone-100" dir="ltr">
+                                  {restaurant.priceRange}
+                                </span>
+                              </div>
+                              
+                              <h3 className="text-xl font-black text-stone-900 pt-1">
+                                {restaurant.name}
+                              </h3>
+                            </div>
+                            
+                            <button
+                              onClick={() => setDeleteConfirmId(restaurant.id)}
+                              className="text-stone-300 hover:text-red-500 p-1 transition-colors duration-200 font-bold"
+                              title="מחק רישום"
+                            >
+                              ✕
+                            </button>
+                          </div>
+
+                          {restaurant.location && (
+                            <div className="flex items-center gap-1.5 text-xs text-stone-500 font-medium">
+                              📍 <span>{restaurant.location}</span>
+                            </div>
+                          )}
+
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-2 border-t border-b border-stone-100">
+                            <Stars rating={restaurant.rating} />
+                            
+                            {restaurant.wasTasty && (
+                              <span className="bg-amber-500/5 text-amber-600 text-[10px] px-2.5 py-1 rounded border border-amber-500/15 font-bold self-start sm:self-auto">
+                                {restaurant.wasTasty}
+                              </span>
+                            )}
+                          </div>
+
+                          <div>
+                            {restaurant.recommend ? (
+                              <span className="text-[10px] text-emerald-600 border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-1 rounded font-black uppercase tracking-wider inline-flex items-center gap-1.5">
+                                ✓ מומלץ לביקור
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-red-600 border border-red-500/20 bg-red-500/5 px-2.5 py-1 rounded font-black uppercase tracking-wider inline-flex items-center gap-1.5">
+                                ✗ פחות מומלץ
+                              </span>
+                            )}
+                          </div>
+
+                          {restaurant.dishes && (
+                            <div className="bg-stone-50 border-r-4 border-[#F26419] p-4 rounded-xl">
+                              <div className="text-[9px] font-black text-stone-400 uppercase tracking-widest mb-1">המנה שהוזמנה:</div>
+                              <p className="text-xs text-stone-800 font-extrabold leading-relaxed">{restaurant.dishes}</p>
+                            </div>
+                          )}
+
+                          {restaurant.review && (
+                            <p className="text-sm text-stone-500 italic leading-relaxed pr-3 border-r border-stone-200 font-light">
+                              "{restaurant.review}"
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="bg-stone-50/50 px-6 py-3 border-t border-stone-100/60 text-[10px] text-stone-400 font-bold tracking-wider uppercase">
+                          תאריך ביקור: {new Date(restaurant.date).toLocaleDateString('he-IL', { year: 'numeric', month: 'long', day: 'numeric' })}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </main>
+
+          {/* מודאל הוספת מסעדה */}
+          {isFormOpen && (
+            <div className="fixed inset-0 bg-stone-900/40 flex items-center justify-center p-4 z-50 backdrop-blur-sm overflow-y-auto">
+              <div className="bg-white border border-stone-200 rounded-2xl max-w-xl w-full p-6 sm:p-8 shadow-2xl relative my-8">
+                <button
+                  onClick={() => setIsFormOpen(false)}
+                  className="absolute top-5 left-5 text-stone-400 hover:text-stone-900 transition-colors w-8 h-8 rounded-full flex items-center justify-center bg-stone-50 border border-stone-200 font-light text-lg"
+                >
+                  ✕
+                </button>
+
+                <h2 className="text-xl font-black text-[#F26419] mb-6 pb-2 border-b border-stone-100 uppercase tracking-wider">
+                  ⭐ הוספת חוויה חדשה
+                </h2>
+
+                <form onSubmit={handleSubmit} className="space-y-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">שם המקום *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="לדוגמה: לה פיאצה"
+                        value={formData.name}
+                        onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                        className="w-full px-4 py-2.5 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">סוג המטבח</label>
+                      <select
+                        value={formData.type}
+                        onChange={(e) => setFormData({ ...formData, type: e.target.value })}
+                        className="w-full px-4 py-2.5 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900 font-semibold cursor-pointer"
+                      >
+                        {RESTAURANT_TYPES.map(type => (
+                          <option key={type} value={type}>{type}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">מיקום / עיר / סניף</label>
+                    <input
+                      type="text"
+                      placeholder="לדוגמה: אשדוד, מרכז העיר"
+                      value={formData.location}
+                      onChange={(e) => setFormData({ ...formData, location: e.target.value })}
+                      className="w-full px-4 py-2.5 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">מה הזמנתם?</label>
+                    <input
+                      type="text"
+                      placeholder="לדוגמה: פיצה משפחתית, סושי טרי, פסטה..."
+                      value={formData.dishes}
+                      onChange={(e) => setFormData({ ...formData, dishes: e.target.value })}
+                      className="w-full px-4 py-2.5 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">איך הייתה חווית הטעם?</label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { label: 'טעים מאוד! 😋', val: 'טעים מאוד! 😋' },
+                        { label: 'היה נחמד 😐', val: 'היה נחמד 😐' },
+                        { label: 'פחות... 😞', val: 'פחות... 😞' }
+                      ].map((item) => (
+                        <button
+                          key={item.val}
+                          type="button"
+                          onClick={() => setFormData({ ...formData, wasTasty: item.val })}
+                          className={`py-2.5 px-2 text-xs font-black border transition-all rounded-xl ${
+                            formData.wasTasty === item.val
+                              ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                              : 'bg-stone-50 border-stone-200 text-stone-500 hover:border-stone-300'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+                    <div>
+                      <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">דירוג בכוכבים</label>
+                      <div className="py-2 flex justify-center border border-stone-200 rounded-xl bg-stone-50/50">
+                        <Stars
+                          rating={formData.rating}
+                          interactive={true}
+                          onChange={(val) => setFormData({ ...formData, rating: val })}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">רמת מחיר</label>
+                      <div className="flex gap-2" dir="ltr">
+                        {['₪', '₪₪', '₪₪₪'].map((price) => (
+                          <button
+                            key={price}
+                            type="button"
+                            onClick={() => setFormData({ ...formData, priceRange: price })}
+                            className={`flex-1 py-2.5 text-xs font-black border transition-all rounded-xl ${
+                              formData.priceRange === price
+                                ? 'bg-[#F26419] border-[#F26419] text-white shadow-sm'
+                                : 'bg-stone-50 border-stone-200 text-stone-500 hover:border-stone-300'
+                            }`}
+                          >
+                            {price}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">תאריך ביקור</label>
+                      <input
+                        type="date"
+                        value={formData.date}
+                        onChange={(e) => setFormData({ ...formData, date: e.target.value })}
+                        className="w-full px-4 py-2 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900 font-bold cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-400 mb-1.5 uppercase tracking-wider">חוות דעת חופשית</label>
+                    <textarea
+                      rows="3"
+                      placeholder="ספרו על חווית השירות, האווירה והשולחן..."
+                      value={formData.review}
+                      onChange={(e) => setFormData({ ...formData, review: e.target.value })}
+                      className="w-full px-4 py-2.5 border border-stone-200 rounded-xl focus:outline-none focus:border-[#F26419] transition-colors text-sm bg-stone-50/50 text-stone-900"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-2">
+                    <input
+                      type="checkbox"
+                      id="recommend"
+                      checked={formData.recommend}
+                      onChange={(e) => setFormData({ ...formData, recommend: e.target.checked })}
+                      className="w-4 h-4 text-[#F26419] border-stone-300 rounded focus:ring-[#F26419]"
+                    />
+                    <label htmlFor="recommend" className="text-sm font-bold text-stone-700 cursor-pointer">
+                      אני ממליץ בחום לבקר במקום זה 👍
+                    </label>
+                  </div>
+
+                  <div className="flex justify-end gap-3 pt-4 border-t border-stone-100">
+                    <button
+                      type="button"
+                      onClick={() => setIsFormOpen(false)}
+                      className="px-5 py-2.5 rounded-xl border border-stone-200 text-stone-500 font-bold text-xs hover:bg-stone-50 transition-colors"
+                    >
+                      ביטול
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSaving}
+                      className="px-5 py-2.5 rounded-xl bg-[#F26419] text-white font-extrabold text-xs hover:bg-[#d65210] disabled:bg-stone-300 transition-all shadow-md"
+                    >
+                      {isSaving ? 'שומר...' : 'שמור חוויה ✨'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* מודאל אישור מחיקה */}
+          {deleteConfirmId && (
+            <div className="fixed inset-0 bg-stone-900/40 flex items-center justify-center p-4 z-50 backdrop-blur-sm">
+              <div className="bg-white border border-stone-200 rounded-2xl max-w-sm w-full p-6 shadow-2xl relative text-center">
+                <span className="text-4xl block mb-3">🗑️</span>
+                <h3 className="text-lg font-black text-stone-900 mb-2">למחוק את חוות הדעת?</h3>
+                <p className="text-sm text-stone-500 mb-6">פעולה זו אינה ניתנת לביטול.</p>
+                <div className="flex justify-center gap-3">
+                  <button
+                    onClick={() => setDeleteConfirmId(null)}
+                    className="px-4 py-2 rounded-xl border border-stone-200 text-stone-500 font-bold text-xs hover:bg-stone-50 transition-colors"
+                  >
+                    ביטול
+                  </button>
+                  <button
+                    onClick={handleDeleteConfirm}
+                    className="px-4 py-2 rounded-xl bg-red-500 hover:bg-red-600 text-white font-extrabold text-xs transition-colors shadow-md shadow-red-500/15"
+                  >
+                    מחק לצמיתות
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // הפעלת האפליקציה על ה-DOM בצורה בטוחה עם JSX תואם Babel
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
